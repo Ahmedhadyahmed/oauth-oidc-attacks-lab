@@ -15,6 +15,8 @@ Part 2 (this file) implements the NORMAL, SAFE flow. Later parts plug in here:
   PART 5 : require/verify PKCE (code_challenge / code_verifier) in fixed mode
 """
 import argparse
+import base64
+import hashlib
 import json
 import os
 import secrets
@@ -62,11 +64,43 @@ AUTHZ_PARAMS = ["response_type", "client_id", "redirect_uri", "scope",
 def is_redirect_uri_allowed(client: dict, redirect_uri: str) -> bool:
     """Decide whether redirect_uri may be used for this client.
 
-    Part 2: exact string match against the registered list (the SAFE behaviour,
-    required by RFC 9700).
-    PART 3 HOOK: in vulnerable mode this becomes a weak (prefix/substring) check.
+    fixed mode (the SAFE behaviour, required by RFC 9700):
+        exact string match against the registered list.
+
+    vulnerable mode (PART 3, the bug being demonstrated):
+        the check only looks for a registered URI as a SUBSTRING of redirect_uri,
+        instead of matching it exactly. This is a real-world pattern: a server
+        that checks "does this contain our callback path" rather than "is this
+        exactly our callback". An attacker can put the registered URI anywhere
+        inside a parameter of their OWN url, e.g.:
+            http://localhost:5002/collect?x=http://localhost:5001/callback
+        which contains the registered URI as a substring and passes the check,
+        even though the browser is actually sent to the attacker's server
+        on port 5002.
     """
-    return redirect_uri in client["redirect_uris"]
+    if config.MODE == "fixed":
+        return redirect_uri in client["redirect_uris"]
+    return any(registered in redirect_uri for registered in client["redirect_uris"])
+
+
+def pkce_verifier_matches(verifier: str, challenge: str, method: str) -> bool:
+    """RFC 7636: does this code_verifier hash to the registered code_challenge?
+
+    No config.MODE branch here on purpose. A real authorization server
+    always enforces PKCE for any authorization code that was issued with a
+    code_challenge attached -- there is no "fixed vs vulnerable" behaviour
+    on the AS side. PART 5's vulnerability lives entirely on the CLIENT: a
+    vulnerable-mode client (standing in for a public client that never
+    adopted PKCE) simply never sends a code_challenge in the first place,
+    so this function is never even called for its codes.
+    """
+    if method not in ("S256", "plain", ""):
+        return False
+    if method in ("", "plain"):
+        return secrets.compare_digest(verifier, challenge)
+    digest = hashlib.sha256(verifier.encode()).digest()
+    computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    return secrets.compare_digest(computed, challenge)
 
 
 def error_page(message: str, status: int = 400):
@@ -231,7 +265,21 @@ def token():
         return token_error("invalid_grant", "Code was issued to another client.")
     if record["redirect_uri"] != request.form.get("redirect_uri", ""):
         return token_error("invalid_grant", "redirect_uri does not match the authorization request.")
-    # PART 5 HOOK: verify PKCE here (code_verifier vs record["code_challenge"]).
+    if record["code_challenge"]:
+        # This code was issued with a PKCE challenge attached (the client
+        # sent code_challenge at /authorize) -- so redeeming it REQUIRES the
+        # matching code_verifier now, no matter who is presenting the code.
+        # This is what stops Attack 3: an attacker who only intercepted the
+        # code (e.g. via a leaked redirect, browser history, a proxy log)
+        # never had the verifier, which was generated and kept entirely
+        # inside the legitimate client's own session.
+        verifier = request.form.get("code_verifier", "")
+        method = record["code_challenge_method"] or "S256"
+        if not verifier or not pkce_verifier_matches(verifier, record["code_challenge"], method):
+            return token_error("invalid_grant", "PKCE verification failed: code_verifier does not match code_challenge.")
+    # If no code_challenge was registered for this code (vulnerable-mode
+    # client, which never sent one), no PKCE check applies -- anyone who has
+    # the code can redeem it, exactly like a pre-PKCE OAuth flow.
 
     access_token = secrets.token_urlsafe(32)
     ACCESS_TOKENS[access_token] = {

@@ -13,6 +13,8 @@ Part 2 (this file) implements the NORMAL, SAFE flow. Later parts plug in here:
   PART 5 : skip PKCE in vulnerable mode; weaken validate_id_token() for the OIDC bonus
 """
 import argparse
+import base64
+import hashlib
 import os
 import secrets
 import sys
@@ -81,20 +83,54 @@ def index():
 
 @app.route("/login")
 def login():
-    # `state` ties the callback to THIS browser session (stops login CSRF).
-    # PART 4 HOOK: vulnerable mode will not send / check state.
-    session["oauth_state"] = secrets.token_urlsafe(16)
     # `nonce` ties the ID token to this session (stops ID token replay).
+    # This is unrelated to Attack 2 and stays on in both modes.
     session["oauth_nonce"] = secrets.token_urlsafe(16)
     params = {
         "response_type": "code",
         "client_id": config.CLIENT_ID,
         "redirect_uri": config.REGISTERED_REDIRECT_URI,
         "scope": "openid profile email",
-        "state": session["oauth_state"],
         "nonce": session["oauth_nonce"],
     }
-    # PART 5 HOOK: add code_challenge / code_challenge_method (PKCE) here.
+
+    # `state` ties the callback to THIS browser session (stops login CSRF).
+    #
+    # fixed mode (SAFE, required by RFC 6749 section 10.12):
+    #     generate a fresh, unguessable state per login attempt, bind it to
+    #     this session, and send it to the AS.
+    #
+    # vulnerable mode (PART 4, the bug being demonstrated):
+    #     never generate or send a state at all. With nothing stored in the
+    #     session to compare against, /callback below has no way to tell a
+    #     legitimate callback from this login attempt apart from a code an
+    #     attacker captured from their OWN login and handed to the victim's
+    #     browser directly. Both look identical: just a GET to /callback
+    #     with a code that happens to be valid.
+    if config.MODE == "fixed":
+        session["oauth_state"] = secrets.token_urlsafe(16)
+        params["state"] = session["oauth_state"]
+    # PKCE: binds the eventual /token exchange to THIS login attempt, even
+    # if the authorization code itself leaks somewhere along the way (a
+    # referer header, a proxy log, browser history, a misconfigured
+    # redirect). The verifier never leaves this session; only its SHA-256
+    # hash (the challenge) travels with the code.
+    #
+    # fixed mode (SAFE, required by RFC 9700 for all clients, public or
+    # confidential):
+    #     generate a fresh code_verifier, keep it in the session, and send
+    #     only its challenge to the AS.
+    #
+    # vulnerable mode (PART 5, the bug being demonstrated -- stands in for
+    # a public client, e.g. a mobile or SPA client, that never adopted
+    # PKCE): send no challenge at all. The code the AS issues is then
+    # redeemable by anyone who gets hold of it, with nothing extra needed.
+    if config.MODE == "fixed":
+        code_verifier = secrets.token_urlsafe(64)
+        session["pkce_verifier"] = code_verifier
+        digest = hashlib.sha256(code_verifier.encode()).digest()
+        params["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+        params["code_challenge_method"] = "S256"
     return redirect(f"{config.AS_URL}/authorize?{urlencode(params)}")
 
 
@@ -106,21 +142,37 @@ def callback():
     if not code:
         return show_error("Missing authorization code.")
 
-    # PART 4 HOOK: check that request.args["state"] equals session["oauth_state"].
-    expected_state = session.pop("oauth_state", None)
-    if not expected_state or request.args.get("state") != expected_state:
-        return show_error("Invalid state (possible CSRF).")
+    # fixed mode: require the state we stored in /login to come back unchanged.
+    # A missing state (nothing was ever stored, e.g. this browser never
+    # called our own /login), or one that doesn't match, means this request
+    # did not originate from a login attempt THIS session actually started
+    # -> reject it, whether or not the code itself is otherwise valid.
+    #
+    # vulnerable mode: skip this check entirely (PART 4). Any syntactically
+    # valid code presented to /callback is exchanged, regardless of who
+    # started the login that produced it.
+    if config.MODE == "fixed":
+        expected_state = session.pop("oauth_state", None)
+        if not expected_state or request.args.get("state") != expected_state:
+            return show_error("Invalid state (possible CSRF).")
 
     # Back-channel request: exchange the code for tokens (the browser never sees these).
+    token_data = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": config.REGISTERED_REDIRECT_URI,
+        "client_id": config.CLIENT_ID,
+        "client_secret": config.CLIENT_SECRET,
+    }
+    # Send back the verifier for the AS to hash and compare against the
+    # challenge it stored for this code. In vulnerable mode no verifier was
+    # ever generated, so there's nothing to send -- matching a code that was
+    # issued with no challenge in the first place.
+    pkce_verifier = session.pop("pkce_verifier", None)
+    if pkce_verifier:
+        token_data["code_verifier"] = pkce_verifier
     try:
-        resp = requests.post(f"{config.AS_URL}/token", data={
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": config.REGISTERED_REDIRECT_URI,
-            "client_id": config.CLIENT_ID,
-            "client_secret": config.CLIENT_SECRET,
-            # PART 5 HOOK: add "code_verifier" (PKCE) here.
-        }, timeout=5)
+        resp = requests.post(f"{config.AS_URL}/token", data=token_data, timeout=5)
     except requests.RequestException as exc:
         return show_error(f"Could not reach the token endpoint: {exc}", 502)
     if resp.status_code != 200:
