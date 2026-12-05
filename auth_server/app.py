@@ -1,14 +1,8 @@
 """
-Authorization Server (AS) / OpenID Provider for the OAuth/OIDC lab.   Port 5000
+Authorization Server (AS) / OpenID Provider for the OAuth/OIDC lab.
 
 Endpoints
-  GET  /                                  info page
-  GET/POST /login                         user login (username + password)
-  GET/POST /authorize                     authorization endpoint (consent screen)
-  POST /token                             token endpoint (code -> access + ID token)
-  GET  /userinfo                          profile for a Bearer access token
-  GET  /jwks.json                         public key used to verify ID tokens
-  GET  /.well-known/openid-configuration  OIDC discovery document
+  Routes are loaded from lab_settings.json.
 
 Part 2 (this file) implements the NORMAL, SAFE flow. Later parts plug in here:
   PART 3 : weaken is_redirect_uri_allowed() in vulnerable mode (redirect_uri attack)
@@ -28,28 +22,26 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
-from flask import Flask, jsonify, redirect, request, session
+from flask import Flask, jsonify, redirect, request, session, url_for
 
 import config
 from ui import render_page
 
 app = Flask(__name__)
 app.secret_key = config.AS_SESSION_SECRET
-app.config["SESSION_COOKIE_NAME"] = "as_session"  # distinct name: cookies are shared across localhost ports
+app.config["SESSION_COOKIE_NAME"] = config.AS_SESSION_COOKIE
+ROLE = config.APP_NAMES["auth"]
 
-# ---------------------------------------------------------------- keys (OIDC)
 # A fresh RSA key pair is created at every start. ID tokens are signed with the
-# private key (RS256); clients verify them with the public key from /jwks.json.
-_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+# private key; clients verify it using the configured JWKS endpoint.
+_private_key = rsa.generate_private_key(public_exponent=65537, key_size=config.RSA_KEY_SIZE)
 _public_key = _private_key.public_key()
-KEY_ID = "lab-key-1"
 
-# ------------------------------------------------------------- in-memory data
 CLIENTS = {
     config.CLIENT_ID: {
         "secret": config.CLIENT_SECRET,
         "redirect_uris": [config.REGISTERED_REDIRECT_URI],  # the registered list
-        "name": "Demo Client App",
+        "name": config.CLIENT_NAME,
     }
 }
 AUTH_CODES = {}     # code  -> record (see issue_code)
@@ -60,7 +52,6 @@ AUTHZ_PARAMS = ["response_type", "client_id", "redirect_uri", "scope",
                 "state", "nonce", "code_challenge", "code_challenge_method"]
 
 
-# ------------------------------------------------------------------- helpers
 def is_redirect_uri_allowed(client: dict, redirect_uri: str) -> bool:
     """Decide whether redirect_uri may be used for this client.
 
@@ -69,14 +60,8 @@ def is_redirect_uri_allowed(client: dict, redirect_uri: str) -> bool:
 
     vulnerable mode (PART 3, the bug being demonstrated):
         the check only looks for a registered URI as a SUBSTRING of redirect_uri,
-        instead of matching it exactly. This is a real-world pattern: a server
-        that checks "does this contain our callback path" rather than "is this
-        exactly our callback". An attacker can put the registered URI anywhere
-        inside a parameter of their OWN url, e.g.:
-            http://localhost:5002/collect?x=http://localhost:5001/callback
-        which contains the registered URI as a substring and passes the check,
-        even though the browser is actually sent to the attacker's server
-        on port 5002.
+        instead of matching it exactly. The lab demonstrates the risk using
+        configured local callback and listener endpoints.
     """
     if config.MODE == "fixed":
         return redirect_uri in client["redirect_uris"]
@@ -94,7 +79,7 @@ def pkce_verifier_matches(verifier: str, challenge: str, method: str) -> bool:
     adopted PKCE) simply never sends a code_challenge in the first place,
     so this function is never even called for its codes.
     """
-    if method not in ("S256", "plain", ""):
+    if method not in config.PKCE_ALLOWED_METHODS:
         return False
     if method in ("", "plain"):
         return secrets.compare_digest(verifier, challenge)
@@ -105,7 +90,7 @@ def pkce_verifier_matches(verifier: str, challenge: str, method: str) -> bool:
 
 def error_page(message: str, status: int = 400):
     body = "<h2>Error</h2><p>{{ message }}</p>"
-    return render_page("Authorization Server", "Error", body, message=message), status
+    return render_page(ROLE, "Error", body, message=message), status
 
 
 def redirect_with(redirect_uri: str, **params):
@@ -128,13 +113,13 @@ def validate_authz_request(req: dict):
         return None, "Unknown client_id."
     if not req["redirect_uri"] or not is_redirect_uri_allowed(client, req["redirect_uri"]):
         return None, "Invalid redirect_uri."
-    if req["response_type"] != "code":
+    if req["response_type"] != config.RESPONSE_TYPE:
         return None, "Only response_type=code is supported."
     return client, None
 
 
 def issue_code(req: dict, username: str) -> str:
-    code = secrets.token_urlsafe(24)
+    code = secrets.token_urlsafe(config.CODE_RANDOM_BYTES)
     AUTH_CODES[code] = {
         "client_id": req["client_id"],
         "redirect_uri": req["redirect_uri"],
@@ -163,7 +148,12 @@ def make_id_token(username: str, client_id: str, nonce: str) -> str:
     }
     if nonce:
         claims["nonce"] = nonce
-    return jwt.encode(claims, _private_key, algorithm="RS256", headers={"kid": KEY_ID})
+    return jwt.encode(
+        claims,
+        _private_key,
+        algorithm=config.ID_TOKEN_ALGORITHM,
+        headers={"kid": config.OIDC_KEY_ID},
+    )
 
 
 def token_error(error: str, description: str, status: int = 400):
@@ -181,21 +171,29 @@ def authenticate_client():
     return None, None
 
 
-# ----------------------------------------------------------------- web pages
-@app.route("/")
+@app.route(config.ROUTES["auth"]["home"])
 def index():
-    body = """<h2>Authorization Server</h2>
-    <p>Demo users: <code>alice / alice123</code> and <code>mallory / mallory123</code>.</p>
-    <p>Discovery: <a href="/.well-known/openid-configuration">openid-configuration</a></p>"""
-    return render_page("Authorization Server", "AS", body)
+    body = """<h2>{{ app_name }}</h2>
+    <p>Configured demo accounts:</p>
+    <ul>{% for username, user in users.items() %}
+      <li><code>{{ username }} / {{ user.password }}</code> — {{ user.name }}</li>
+    {% endfor %}</ul>
+    <p>Discovery: <a href="{{ url_for('discovery') }}">openid-configuration</a></p>"""
+    return render_page(
+        ROLE,
+        ROLE,
+        body,
+        app_name=ROLE,
+        users=config.USERS,
+    )
 
 
-@app.route("/login", methods=["GET", "POST"])
+@app.route(config.ROUTES["auth"]["login"], methods=["GET", "POST"])
 def login():
-    next_url = request.values.get("next", "/")
+    next_url = request.values.get("next", config.ROUTES["auth"]["home"])
     # only allow local paths as `next` (prevents our own open redirect)
-    if not next_url.startswith("/") or next_url.startswith("//"):
-        next_url = "/"
+    if not next_url.startswith("/") or next_url.startswith("//") or "\\" in next_url:
+        next_url = config.ROUTES["auth"]["home"]
     error = None
     if request.method == "POST":
         username = request.form.get("username", "")
@@ -212,10 +210,10 @@ def login():
       <label>Password<input name="password" type="password"></label>
       <button type="submit">Sign in</button>
     </form>"""
-    return render_page("Authorization Server", "Sign in", body, error=error, next_url=next_url)
+    return render_page(ROLE, "Sign in", body, error=error, next_url=next_url)
 
 
-@app.route("/authorize", methods=["GET", "POST"])
+@app.route(config.ROUTES["auth"]["authorize"], methods=["GET", "POST"])
 def authorize():
     req = get_authz_request(request.values)
     client, err = validate_authz_request(req)
@@ -224,7 +222,7 @@ def authorize():
 
     username = session.get("user")
     if not username:  # not logged in: log in first, then come back here
-        return redirect("/login?" + urlencode({"next": "/authorize?" + urlencode(req)}))
+        return redirect(url_for("login", next=f"{config.ROUTES['auth']['authorize']}?{urlencode(req)}"))
 
     if request.method == "POST":  # user pressed Allow / Deny on the consent page
         if request.form.get("decision") != "approve":
@@ -240,12 +238,11 @@ def authorize():
       <button name="decision" value="approve">Allow</button>
       <button name="decision" value="deny" class="deny">Deny</button>
     </form>"""
-    return render_page("Authorization Server", "Consent", body,
+    return render_page(ROLE, "Consent", body,
                        client_name=client["name"], user=username, scope=req["scope"], req=req)
 
 
-# ------------------------------------------------------------------ API
-@app.route("/token", methods=["POST"])
+@app.route(config.ROUTES["auth"]["token"], methods=["POST"])
 def token():
     client_id, client = authenticate_client()
     if client is None:
@@ -267,21 +264,21 @@ def token():
         return token_error("invalid_grant", "redirect_uri does not match the authorization request.")
     if record["code_challenge"]:
         # This code was issued with a PKCE challenge attached (the client
-        # sent code_challenge at /authorize) -- so redeeming it REQUIRES the
+        # sent code_challenge at the authorization endpoint) -- so redeeming it REQUIRES the
         # matching code_verifier now, no matter who is presenting the code.
         # This is what stops Attack 3: an attacker who only intercepted the
         # code (e.g. via a leaked redirect, browser history, a proxy log)
         # never had the verifier, which was generated and kept entirely
         # inside the legitimate client's own session.
         verifier = request.form.get("code_verifier", "")
-        method = record["code_challenge_method"] or "S256"
+        method = record["code_challenge_method"] or config.PKCE_METHOD
         if not verifier or not pkce_verifier_matches(verifier, record["code_challenge"], method):
             return token_error("invalid_grant", "PKCE verification failed: code_verifier does not match code_challenge.")
     # If no code_challenge was registered for this code (vulnerable-mode
     # client, which never sent one), no PKCE check applies -- anyone who has
     # the code can redeem it, exactly like a pre-PKCE OAuth flow.
 
-    access_token = secrets.token_urlsafe(32)
+    access_token = secrets.token_urlsafe(config.ACCESS_TOKEN_RANDOM_BYTES)
     ACCESS_TOKENS[access_token] = {
         "username": record["username"], "scope": record["scope"],
         "client_id": client_id, "exp": time.time() + config.TOKEN_TTL,
@@ -292,12 +289,12 @@ def token():
         "expires_in": config.TOKEN_TTL,
         "scope": record["scope"],
     }
-    if "openid" in record["scope"].split():
+    if config.OPENID_SCOPE in record["scope"].split():
         response["id_token"] = make_id_token(record["username"], client_id, record["nonce"])
     return jsonify(response)
 
 
-@app.route("/userinfo")
+@app.route(config.ROUTES["auth"]["userinfo"])
 def userinfo():
     header = request.headers.get("Authorization", "")
     token_data = ACCESS_TOKENS.get(header[7:]) if header.startswith("Bearer ") else None
@@ -307,31 +304,36 @@ def userinfo():
     return jsonify({"sub": token_data["username"], "name": user["name"], "email": user["email"]})
 
 
-@app.route("/jwks.json")
+@app.route(config.ROUTES["auth"]["jwks"])
 def jwks():
     jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(_public_key))
-    jwk.update({"kid": KEY_ID, "use": "sig", "alg": "RS256"})
+    jwk.update({"kid": config.OIDC_KEY_ID, "use": "sig", "alg": config.ID_TOKEN_ALGORITHM})
     return jsonify({"keys": [jwk]})
 
 
-@app.route("/.well-known/openid-configuration")
+@app.route(config.ROUTES["auth"]["discovery"])
 def discovery():
     return jsonify({
         "issuer": config.ISSUER,
-        "authorization_endpoint": f"{config.AS_URL}/authorize",
-        "token_endpoint": f"{config.AS_URL}/token",
-        "userinfo_endpoint": f"{config.AS_URL}/userinfo",
-        "jwks_uri": f"{config.AS_URL}/jwks.json",
-        "response_types_supported": ["code"],
-        "id_token_signing_alg_values_supported": ["RS256"],
+        "authorization_endpoint": config.endpoint("auth", "authorize"),
+        "token_endpoint": config.endpoint("auth", "token"),
+        "userinfo_endpoint": config.endpoint("auth", "userinfo"),
+        "jwks_uri": config.endpoint("auth", "jwks"),
+        "response_types_supported": [config.RESPONSE_TYPE],
+        "id_token_signing_alg_values_supported": [config.ID_TOKEN_ALGORITHM],
     })
+
+
+@app.route(config.ROUTES["auth"]["health"])
+def health():
+    return jsonify({"mode": config.MODE})
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="OAuth/OIDC lab: authorization server")
-    parser.add_argument("--mode", choices=["vulnerable", "fixed"], help="overrides LAB_MODE")
+    parser.add_argument("--mode", choices=config.MODES, help="overrides LAB_MODE")
     args = parser.parse_args()
     if args.mode:
         config.set_mode(args.mode)
-    print(f"[AS] mode={config.MODE}  http://localhost:{config.AS_PORT}")
-    app.run(host=config.HOST, port=config.AS_PORT, debug=False)
+    print(f"[AS] mode={config.MODE}  {config.AS_URL}")
+    app.run(host=config.BIND_HOST, port=config.AS_PORT, debug=False)

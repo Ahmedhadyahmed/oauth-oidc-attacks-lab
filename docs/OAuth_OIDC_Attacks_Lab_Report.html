@@ -1,0 +1,169 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>OAuth/OIDC Attacks Lab Report</title>
+<style>
+@page { size: A4; margin: 14mm; }
+body { font-family: Arial, sans-serif; color: #1f2937; line-height: 1.35; font-size: 11pt; }
+.cover { height: 245mm; display: flex; flex-direction: column; justify-content: center; text-align: center; page-break-after: always; }
+.cover h1 { font-size: 30pt; margin-bottom: 18mm; }
+.cover h2 { font-size: 18pt; margin: 8mm 0 3mm; }
+.cover p { font-size: 14pt; margin: 2mm; }
+h1 { color: #172b4d; border-bottom: 2px solid #2563eb; padding-bottom: 2mm; page-break-after: avoid; }
+h2 { color: #1d4ed8; page-break-after: avoid; }
+h3 { margin-bottom: 2mm; page-break-after: avoid; }
+table { width: 100%; border-collapse: collapse; margin: 4mm 0; }
+th, td { border: 1px solid #9ca3af; padding: 2mm; vertical-align: top; }
+th { background: #e5e7eb; }
+.note { background: #eff6ff; border-left: 4px solid #2563eb; padding: 3mm; }
+.pair { display: flex; gap: 3mm; page-break-inside: avoid; margin: 3mm 0 7mm; }
+.shot { width: 50%; text-align: center; }
+.shot img { width: 100%; border: 1px solid #d1d5db; }
+.shot b { display: block; margin-bottom: 2mm; }
+.page { page-break-before: always; }
+ul { margin-top: 1mm; }
+small { color: #4b5563; }
+</style>
+</head>
+<body>
+
+<section class="cover">
+  <h1>OAuth/OIDC Attacks Lab</h1>
+  <h2>Ahmed Hady</h2>
+  <p>ID: 231010704</p>
+  <h2>Mazen Elfaham</h2>
+  <p>ID: 231010371</p>
+  <p><b>Web Security - Term Project Report</b></p>
+</section>
+
+<section>
+<h1>Planning and Task Contribution</h1>
+<table>
+<tr><th>Name</th><th>ID</th><th>Tasks assigned</th><th>Contribution</th></tr>
+<tr><td>Ahmed Hady</td><td>231010704</td><td>Authorization server; configuration; Attack 1; Attack 3; report assembly</td><td>Designed and implemented the server-side authorization-code flow, redirect URI exact-match fix, PKCE challenge/verifier enforcement, and the two corresponding exploit/fix scenarios. Wrote the technical server sections and assembled the PDF.</td></tr>
+<tr><td>Mazen Elfaham</td><td>231010371</td><td>Client app; dashboard; attacker listener; Attack 2; OIDC validation; screenshots</td><td>Designed and implemented client-side state handling, ID-token validation, dashboard automation, the local listener, and the login-CSRF scenario. Captured evidence and wrote the client, state/CSRF, and OIDC sections.</td></tr>
+<tr><td>Both</td><td>231010704 / 231010371</td><td>Research notes, README, integration testing, and discussion preparation</td><td>Rewrote the notes, reviewed the implementation, ran vulnerable/fixed modes and tests, verified the README and submission artifacts, and prepared the joint demonstration.</td></tr>
+</table>
+<p><b>Report assembly owner:</b> Ahmed Hady (joint technical review)</p>
+</section>
+
+<section class="page">
+<h1>Research Explanation</h1>
+
+<h2>Redirect URI and PKCE - Ahmed Hady [1], [2], [3]</h2>
+<p>OAuth's authorization-code flow lets the authorization server (AS) send a
+short-lived code to the registered client callback. The lab's vulnerable AS
+does not compare the requested URI exactly. Instead, it accepts any URI that
+<b>contains the registered callback as a substring</b>. The exploit therefore
+uses an attacker URL that includes the real callback string; fixed mode rejects
+it because only exact registration matching is allowed [1], [3].</p>
+
+<p>The PKCE weakness is that <b>the client omits the PKCE challenge in
+vulnerable mode</b>. No challenge or verifier is created, so the AS stores no
+binding for the code and the token endpoint accepts an exchange by anyone with
+the code. Fixed mode generates a random verifier, sends the S256 challenge,
+keeps the verifier in the client session, and requires the verifier at the token
+endpoint [2], [3].</p>
+
+<h2>State/CSRF and OIDC - Mazen Elfaham [1], [3], [6], [7], [9]</h2>
+<p>The <code>state</code> value binds an authorization response to the browser
+session that began login [1]. In vulnerable mode, the client generates neither
+state nor an expected session value. Mallory can obtain her own code and deliver
+it to a victim browser, which then logs in as Mallory. Fixed mode generates a
+fresh state, stores it for the login, checks it once in the callback, and
+rejects a missing or mismatched value [1], [3].</p>
+
+<p>OpenID Connect adds identity claims in a signed ID token [6]. This lab
+implements signature validation with the JWKS RSA key and an RS256 allow-list,
+plus issuer (<code>iss</code>), audience (<code>aud</code>, configured client),
+expiry (<code>exp</code>), nonce, and required subject checks. It also checks
+that the UserInfo subject matches the ID-token subject [9]. These checks do
+not vary by lab mode. The lab does not implement or accept an
+<code>alg: none</code> token, so the report does not claim an <code>alg: none</code>
+demonstration [6], [7], [9].</p>
+</section>
+
+<section class="page">
+<h1>Design and Implementation</h1>
+<h2>Components</h2>
+<ul>
+<li><b>Authorization server:</b> login, consent, code issuance, token exchange,
+UserInfo, JWKS, discovery, and exact/substring redirect validation.</li>
+<li><b>Client app:</b> login, state/nonce/PKCE creation in fixed mode, callback
+processing, ID-token validation, profile display, and lab dashboard.</li>
+<li><b>Attacker listener:</b> captures codes and attempts token exchange at
+<code>localhost:5002</code>.</li>
+<li><b>Exploits:</b> separate scripts for redirect URI, login CSRF, and PKCE
+code interception.</li>
+</ul>
+
+<h2>Implementation Steps</h2>
+<ol>
+<li>Centralized host, ports, routes, users, lifetimes, and scenarios in
+<code>lab_settings.json</code>; configuration loading enforces loopback hosts.</li>
+<li>Implemented the authorization-code flow and stored codes/tokens in memory
+for the local demonstration.</li>
+<li>Added vulnerable substring redirect validation and fixed exact matching.</li>
+<li>Added fixed-mode state generation/checking and vulnerable-mode omission.</li>
+<li>Added fixed-mode S256 PKCE creation, challenge storage, and verifier checks;
+kept vulnerable-mode codes without a challenge.</li>
+<li>Implemented RSA-signed OIDC ID tokens and JWKS-based PyJWT validation of
+signature, issuer, audience, expiry, nonce, and subject.</li>
+<li>Added a Flask dashboard that verifies matching server/client modes and runs
+the three scripts.</li>
+</ol>
+
+<div class="note"><b>Scope:</b> The lab runs only on loopback addresses and uses
+demo credentials, short-lived in-memory codes/tokens, and a deliberately simple
+consent screen. It is an educational reproduction, not a production identity
+system.</div>
+</section>
+
+<section class="page">
+<h1>Results: Vulnerable and Fixed</h1>
+
+<h2>Attack 1 - redirect URI manipulation</h2>
+<div class="pair">
+  <div class="shot"><b>Vulnerable: attack succeeded</b><img src="screenshots/Screenshot 2026-12-05 133017.png"></div>
+  <div class="shot"><b>Fixed: AS blocked redirect URI</b><img src="screenshots/Screenshot 2026-12-05 133638.png"></div>
+</div>
+<p>In vulnerable mode, the AS accepted a listener URI containing the registered
+callback and returned the victim's code. Fixed mode rejected the URI at
+<code>/authorize</code>.</p>
+
+<h2>Attack 2 - missing state / login CSRF</h2>
+<div class="pair">
+  <div class="shot"><b>Vulnerable: attack succeeded</b><img src="screenshots/Screenshot 2026-12-05 133022.png"></div>
+  <div class="shot"><b>Fixed: client blocked callback</b><img src="screenshots/Screenshot 2026-12-05 132925.png"></div>
+</div>
+<p>In vulnerable mode, Mallory's code logged the victim browser in as Mallory.
+Fixed mode rejected the callback as invalid/missing state.</p>
+
+<h2>Attack 3 - missing PKCE</h2>
+<div class="pair">
+  <div class="shot"><b>Vulnerable: attack succeeded</b><img src="screenshots/Screenshot 2026-12-05 133025.png"></div>
+  <div class="shot"><b>Fixed: token exchange blocked</b><img src="screenshots/Screenshot 2026-12-05 132929.png"></div>
+</div>
+<p>In vulnerable mode, the attacker redeemed the leaked code without a verifier.
+Fixed mode rejected the code exchange because the verifier did not match the
+stored S256 challenge.</p>
+</section>
+
+<section class="page">
+<h1>References</h1>
+<ol>
+<li>IETF, <i>RFC 6749: The OAuth 2.0 Authorization Framework</i>, 2012. https://www.rfc-editor.org/rfc/rfc6749</li>
+<li>IETF, <i>RFC 7636: Proof Key for Code Exchange by OAuth Public Clients</i>, 2015. https://www.rfc-editor.org/rfc/rfc7636</li>
+<li>IETF, <i>RFC 9700: Best Current Practice for OAuth 2.0 Security</i>, 2025. https://www.rfc-editor.org/rfc/rfc9700</li>
+<li>IETF, <i>RFC 7519: JSON Web Token (JWT)</i>, 2015. https://www.rfc-editor.org/rfc/rfc7519</li>
+<li>IETF, <i>RFC 8725: JSON Web Token Best Current Practices</i>, 2020. https://www.rfc-editor.org/rfc/rfc8725</li>
+<li>OpenID Foundation, <i>OpenID Connect Core 1.0</i>. https://openid.net/specs/openid-connect-core-1_0.html</li>
+<li>OWASP Cheat Sheet Series, <i>JSON Web Token for Java Cheat Sheet</i>. https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_Cheat_Sheet.html</li>
+<li>Pallets Projects, <i>Flask Documentation</i>. https://flask.palletsprojects.com/</li>
+<li>PyJWT, <i>PyJWT Documentation</i>. https://pyjwt.readthedocs.io/</li>
+</ol>
+</section>
+
+</body>
+</html>

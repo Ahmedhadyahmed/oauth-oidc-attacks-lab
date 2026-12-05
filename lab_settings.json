@@ -1,0 +1,126 @@
+{
+  "network": {
+    "bind_host": "127.0.0.1",
+    "public_host": "localhost",
+    "ports": {
+      "auth": 5000,
+      "client": 5001,
+      "attacker": 5002
+    }
+  },
+  "mode": "vulnerable",
+  "app_names": {
+    "auth": "Authorization Server",
+    "client": "Client App",
+    "attacker": "Attacker Listener"
+  },
+  "routes": {
+    "auth": {
+      "home": "/",
+      "login": "/login",
+      "authorize": "/authorize",
+      "token": "/token",
+      "userinfo": "/userinfo",
+      "jwks": "/jwks.json",
+      "discovery": "/.well-known/openid-configuration",
+      "health": "/health"
+    },
+    "client": {
+      "home": "/",
+      "login": "/login",
+      "callback": "/callback",
+      "profile": "/profile",
+      "logout": "/logout",
+      "lab": "/lab"
+    },
+    "attacker": {
+      "home": "/",
+      "collect": "/collect",
+      "exchange": "/exchange"
+    }
+  },
+  "oauth": {
+    "client_id": "demo-client",
+    "client_secret": "demo-secret",
+    "client_name": "Demo Client App",
+    "scopes": [
+      "openid",
+      "profile",
+      "email"
+    ],
+    "openid_scope": "openid",
+    "response_type": "code",
+    "pkce_method": "S256",
+    "pkce_allowed_methods": [
+      "S256",
+      "plain",
+      ""
+    ],
+    "id_token_algorithm": "RS256",
+    "key_id": "lab-key-1"
+  },
+  "users": {
+    "alice": {
+      "password": "alice123",
+      "name": "Alice Victim",
+      "email": "alice@example.test"
+    },
+    "mallory": {
+      "password": "mallory123",
+      "name": "Mallory Attacker",
+      "email": "mallory@example.test"
+    }
+  },
+  "test_accounts": {
+    "victim": "alice",
+    "attacker": "mallory",
+    "smoke": "alice"
+  },
+  "lifetimes": {
+    "authorization_code": 60,
+    "access_token": 3600,
+    "id_token": 300
+  },
+  "security": {
+    "rsa_key_size": 2048,
+    "authorization_code_random_bytes": 24,
+    "access_token_random_bytes": 32,
+    "state_random_bytes": 16,
+    "nonce_random_bytes": 16,
+    "pkce_verifier_random_bytes": 64,
+    "dashboard_csrf_random_bytes": 32
+  },
+  "timeouts": {
+    "http_seconds": 5,
+    "listener_probe_seconds": 1,
+    "listener_start_attempts": 20,
+    "listener_start_delay_seconds": 0.25,
+    "scenario_seconds": 35
+  },
+  "sessions": {
+    "auth_secret": "lab-only-as-secret",
+    "client_secret": "lab-only-client-secret",
+    "auth_cookie_name": "as_session",
+    "client_cookie_name": "client_session"
+  },
+  "scenarios": [
+    {
+      "id": "redirect_uri",
+      "title": "Attack 1: redirect_uri manipulation",
+      "script": "01_redirect_uri.py",
+      "needs_listener": true
+    },
+    {
+      "id": "csrf_state",
+      "title": "Attack 2: missing state (login CSRF)",
+      "script": "02_csrf_state.py",
+      "needs_listener": false
+    },
+    {
+      "id": "pkce",
+      "title": "Attack 3: missing PKCE",
+      "script": "03_pkce_intercept.py",
+      "needs_listener": true
+    }
+  ]
+}

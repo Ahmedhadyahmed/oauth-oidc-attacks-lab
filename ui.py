@@ -14,6 +14,7 @@ PAGE = """<!doctype html>
       font-size:15px;cursor:pointer;text-decoration:none;display:inline-block}
  .deny{background:#777} input{padding:8px;margin:4px 0;width:100%;box-sizing:border-box}
  code,pre{background:#f3f3f3;padding:2px 5px;border-radius:4px;word-break:break-all}
+ pre{white-space:pre-wrap;overflow-wrap:anywhere}
  table{border-collapse:collapse} td{padding:4px 12px 4px 0;vertical-align:top}
 </style></head><body>
 <div class="bar"><b>{{ role }}</b> &middot; mode: <b>{{ mode }}</b></div>
